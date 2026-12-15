@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Tether</string>
-    <string name="dialer_label">Tether phone</string>
+    <string name="app_name">Tether Fork</string>
+    <string name="dialer_label">Tether Fork phone</string>
     <string name="channel_link">Link</string>
     <string name="channel_calls">Calls</string>
     <string name="channel_setup">Setup</string>

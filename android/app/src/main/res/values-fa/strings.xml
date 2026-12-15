@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">تتر</string>
-    <string name="dialer_label">تلفن تتر</string>
+    <string name="app_name">Tether Fork</string>
+    <string name="dialer_label">تلفن Tether Fork</string>
     <string name="channel_link">اتصال</string>
     <string name="channel_calls">تماس‌ها</string>
     <string name="channel_setup">راه‌اندازی</string>
