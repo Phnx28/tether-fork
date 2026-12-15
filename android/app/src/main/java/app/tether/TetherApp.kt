@@ -44,6 +44,7 @@ class TetherApp : Application() {
         nm.createNotificationChannel(NotificationChannel(CH_FIND, getString(R.string.channel_find), NotificationManager.IMPORTANCE_HIGH))
         nm.createNotificationChannel(NotificationChannel(CH_MISSED, getString(R.string.channel_missed), NotificationManager.IMPORTANCE_DEFAULT))
         ensureLinkService()
+        runCatching { app.tether.link.LinkWatchdog.schedule(this) }
     }
 
     /**
@@ -64,6 +65,7 @@ class TetherApp : Application() {
     fun adbPairAndBootstrap(code: String): String {
         app.tether.adb.Adb.get(this).pairWithCode(code)
         prefs.edit().putBoolean("adb_paired", true).apply()
+        app.tether.link.LinkWatchdog.schedule(this)
         val grants = app.tether.adb.Adb.bootstrap(this)
         val helper = hub.helper.ensureRunning() ?: "helper running"
         hub.refresh()

@@ -1,9 +1,17 @@
 package app.tether.audio
 
+import android.app.Notification
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
 import android.util.Log
+import app.tether.R
 import app.tether.adb.Adb
 import app.tether.adb.HelperLife
+import app.tether.adb.HelperRecoveryPlatform
+import app.tether.adb.HelperRecoverySupervisor
+import app.tether.adb.HelperStartResult
 import org.json.JSONObject
 import java.io.DataInputStream
 import java.io.DataOutputStream
@@ -25,6 +33,8 @@ class HelperBridge(private val ctx: Context) {
         const val HELLO = 1; const val START = 2; const val STOP = 3; const val DOWN = 4; const val UP = 5
         const val INFO = 6; const val PROBE = 7; const val QUIT = 8; const val SELFTEST = 9; const val AUTH = 10
         const val NET = 11; const val CHALLENGE = 12; const val PROOF = 14; const val LOCAL = 15; const val CALL = 16; const val DIAG = 17; const val MODULE = 18
+        const val PING = 19
+        private const val NOTIF_RECOVERY = 31
         private const val PREF_BLOCKED = "audio_blocked_fingerprint"
         private const val PREF_ZERO_CALLS = "audio_zero_calls"
         /** Largest frame we accept from the helper (a 20 ms PCM frame is 640 bytes; JSON infos are small). */
@@ -100,6 +110,8 @@ class HelperBridge(private val ctx: Context) {
     @Volatile var onUplink: ((JSONObject) -> Unit)? = null
     @Volatile var onChange: (() -> Unit)? = null
     @Volatile private var pending: Pair<String, CompletableFuture<JSONObject>>? = null
+    private val pingLock = Any()
+    private var pingPending: Pair<String, CompletableFuture<String>>? = null
 
     val connected get() = sock != null && hello != null
 
@@ -144,7 +156,12 @@ class HelperBridge(private val ctx: Context) {
                 if (len !in 0..MAX_FRAME) throw java.io.IOException("helper frame of $len bytes")
                 val p = ByteArray(len).also { input.readFully(it) }
                 when (type) {
-                    HELLO -> { hello = JSONObject(String(p)); Log.i(TAG, "helper connected: $hello"); onChange?.invoke() }
+                    HELLO -> {
+                        hello = JSONObject(String(p))
+                        clearRecoveryNotice()
+                        Log.i(TAG, "helper connected: $hello")
+                        onChange?.invoke()
+                    }
                     DOWN -> {
                         val s = ShortArray(len / 2) { (p[2 * it].toInt() and 0xff or (p[2 * it + 1].toInt() shl 8)).toShort() }
                         onDown?.invoke(s)
@@ -152,7 +169,13 @@ class HelperBridge(private val ctx: Context) {
                     INFO -> {
                         val o = JSONObject(String(p))
                         val pend = pending
-                        if (o.has("autodiag")) {
+                        if (o.has("pong")) {
+                            val pong = o.optString("pong")
+                            synchronized(pingLock) {
+                                val waiting = pingPending
+                                if (waiting != null && waiting.first == pong) waiting.second.complete(pong)
+                            }
+                        } else if (o.has("autodiag")) {
                             Log.i(TAG, "helper diagnostics snapshot: ${o.optString("trigger")}")
                             onDiag?.invoke(o)
                         } else if (o.has("precise")) {
@@ -201,6 +224,8 @@ class HelperBridge(private val ctx: Context) {
                     (if (whyStopped() == "wifi") ": the phone is not on Wi-Fi, so it cannot start again until Wi-Fi is on for a moment" else ""))
                 // Whoever waits for an answer from this helper stops waiting now (not after its 20-25 s timeout).
                 pending?.second?.completeExceptionally(java.io.IOException("helper gone")); pending = null
+                // Start recovery at once rather than waiting for the next reconcile tick.
+                if (wasUp) kick()
             }
             runCatching { c.close() }
             onChange?.invoke()
@@ -281,6 +306,32 @@ class HelperBridge(private val ctx: Context) {
     }
 
     /**
+     * Authenticated liveness round trip. It says nothing about a socket that is merely open:
+     * a hung helper stops answering this, and the supervisor replaces it. The frame is
+     * side-effect-free, unlike the self-test's `PROBE`, which stops the active call audio.
+     */
+    fun ping(timeoutMs: Long = 1_500): Boolean {
+        if (!connected) return false
+        val nonce = java.util.UUID.randomUUID().toString()
+        val f = CompletableFuture<String>()
+        synchronized(pingLock) {
+            if (pingPending != null) return false
+            pingPending = nonce to f
+        }
+        if (!send(PING, JSONObject().put("n", nonce).toString().toByteArray())) {
+            synchronized(pingLock) { if (pingPending?.first == nonce) pingPending = null }
+            return false
+        }
+        return try {
+            f.get(timeoutMs, TimeUnit.MILLISECONDS) == nonce
+        } catch (e: Exception) {
+            false
+        } finally {
+            synchronized(pingLock) { if (pingPending?.first == nonce) pingPending = null }
+        }
+    }
+
+    /**
      * Shell command that starts the helper detached from the ADB stream. The subshell + setsid detach it
      * into its own session; the trailing sleep keeps the ADB shell (and its process group) alive until
      * that has happened, otherwise adbd can kill the child while the stream closes. It still stays in adbd's cgroup
@@ -311,62 +362,127 @@ class HelperBridge(private val ctx: Context) {
         return h.optString("apk") != ctx.applicationInfo.sourceDir
     }
 
-    private val launching = java.util.concurrent.atomic.AtomicBoolean(false)
     private val pool = java.util.concurrent.Executors.newCachedThreadPool { r -> Thread(r, "helper-launch").apply { isDaemon = true } }
+    private val recoveryWork = java.util.concurrent.Executors.newSingleThreadExecutor { r -> Thread(r, "helper-recovery").apply { isDaemon = true } }
+    private val recoveryBusy = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val forceNextLaunch = java.util.concurrent.atomic.AtomicBoolean(false)
     @Volatile private var lastError = "helper did not connect"
-    @Volatile private var nextAttemptAt = 0L
-    @Volatile private var failures = 0
     @Volatile private var lastFailure: String? = null
+
+    private val recovery = HelperRecoverySupervisor(
+        platform = object : HelperRecoveryPlatform {
+            override fun nowMs(): Long = android.os.SystemClock.elapsedRealtime()
+            override fun probe(): Boolean = ping()
+            override fun start(): HelperStartResult {
+                val err = launch()
+                if (err == null) {
+                    lastFailure = null
+                    return HelperStartResult.STARTED
+                }
+                lastError = err
+                if (err != lastFailure) {
+                    lastFailure = err
+                    app.tether.link.LinkLog.add("audio helper did not start: $err")
+                }
+                Log.w(TAG, "helper launch failed: $err")
+                return HelperStartResult.FAILED
+            }
+            override fun isConnected(): Boolean = connected
+        },
+        notify = { reason ->
+            app.tether.link.LinkLog.add(reason)
+            showRecoveryNotice(reason)
+        }
+    )
+
+    private fun showRecoveryNotice(reason: String) {
+        val text = if (reason.startsWith("platform refused")) ctx.getString(R.string.helper_recovery_refused)
+            else ctx.getString(R.string.helper_recovery_paused)
+        val pi = PendingIntent.getActivity(ctx, 0, Intent(ctx, app.tether.ui.MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val n = Notification.Builder(ctx, app.tether.TetherApp.CH_SETUP)
+            .setSmallIcon(R.drawable.ic_tether)
+            .setContentTitle(ctx.getString(R.string.step_helper))
+            .setContentText(text)
+            .setContentIntent(pi)
+            .setAutoCancel(true)
+            .build()
+        runCatching { ctx.getSystemService(NotificationManager::class.java)?.notify(NOTIF_RECOVERY, n) }
+    }
+
+    private fun clearRecoveryNotice() {
+        runCatching { ctx.getSystemService(NotificationManager::class.java)?.cancel(NOTIF_RECOVERY) }
+    }
 
     /** Why the last start failed, while the helper is not running: shown under "Stopped" and kept in the link log. */
     val failure: String? get() = if (connected) null else lastFailure
 
     /**
-     * Starts (or replaces) the helper in the background and returns at once. Never blocks the caller:
-     * an ADB session to an adbd that has just restarted (USB re-plug, Wireless debugging toggled) can
-     * hang, and that must not stall call audio control. Failed launches back off up to 30 s.
+     * Starts (or replaces) the helper in the background and returns at once. Recovery is single-flight,
+     * backed off and stopped by the circuit breaker; a failed probe restarts a hung helper.
      */
     fun kick() {
-        if (connected && !isStale) return
-        if (System.currentTimeMillis() < nextAttemptAt) return
-        if (!launching.compareAndSet(false, true)) return
-        pool.execute {
+        if (connected && !isStale) {
+            forceNextLaunch.set(false)
+            return
+        }
+        val force = forceNextLaunch.getAndSet(false)
+        if (!recoveryBusy.compareAndSet(false, true)) {
+            if (force) forceNextLaunch.set(true)
+            return
+        }
+        recoveryWork.execute {
             try {
-                val err = launch()
-                if (err == null) { failures = 0; nextAttemptAt = 0; lastFailure = null }
-                else {
-                    failures++
-                    lastError = err
-                    // Each new reason once in the link log (retries back off to 30 s and would repeat it).
-                    if (err != lastFailure) app.tether.link.LinkLog.add("audio helper did not start: $err")
-                    lastFailure = err
-                    nextAttemptAt = System.currentTimeMillis() + minOf(30_000L, 3000L * failures)
-                    Log.w(TAG, "helper launch failed ($failures): $err")
+                val outcome = when {
+                    force -> recovery.userStart()
+                    connected && isStale -> recovery.deliberateReplace()
+                    else -> recovery.probeTick()
                 }
+                if (outcome == HelperRecoverySupervisor.Outcome.STARTED ||
+                    outcome == HelperRecoverySupervisor.Outcome.NOT_NEEDED) lastFailure = null
             } finally {
-                launching.set(false)
+                recoveryBusy.set(false)
                 onChange?.invoke()
+                if (forceNextLaunch.get()) kick()
+            }
+        }
+    }
+
+    /** Periodic authenticated liveness check, only for a connected helper. */
+    fun probeNow() {
+        if ((ctx as? app.tether.TetherApp)?.prefs?.getBoolean("adb_paired", false) != true) return
+        if (!connected || isStale) { kick(); return }
+        if (!recoveryBusy.compareAndSet(false, true)) return
+        recoveryWork.execute {
+            try { recovery.probeTick() } finally {
+                recoveryBusy.set(false)
+                onChange?.invoke()
+                if (forceNextLaunch.get()) kick()
             }
         }
     }
 
     /** Waits (bounded) for a running helper; null when it is up, otherwise the reason. */
-    fun ensureRunning(waitMs: Long = 25_000): String? {
+    fun ensureRunning(waitMs: Long = 25_000, user: Boolean = true): String? {
         if ((connected || tryConnect()) && !isStale) return null
-        nextAttemptAt = 0
+        if (user) forceNextLaunch.set(true)
         kick()
         val end = System.currentTimeMillis() + waitMs
         while (System.currentTimeMillis() < end) {
             if (connected && !isStale) return null
-            if (!launching.get()) break
+            if (!recoveryBusy.get() && forceNextLaunch.get()) kick()
+            if (!recoveryBusy.get() && !forceNextLaunch.get()) break
             Thread.sleep(100)
         }
-        return if (connected && !isStale) null else if (launching.get()) "starting" else lastError
+        return if (connected && !isStale) null else if (recoveryBusy.get() || forceNextLaunch.get()) "starting" else (lastFailure ?: lastError)
     }
 
     private fun launch(): String? {
-        if ((connected || tryConnect()) && isStale) {
-            Log.i(TAG, "helper is from an older install (${hello?.optString("apk")}); restarting it")
+        if (connected && !isStale && ping(500)) return null
+        if (connected || tryConnect()) {
+            // A helper that is connected but does not answer the ping is hung (or stale): replace it.
+            if (!isStale && connected && ping(500)) return null
+            Log.i(TAG, "helper is stale or did not answer a probe; restarting it")
             quit()
             repeat(20) { if (!connected) return@repeat; Thread.sleep(100) }
             runCatching { sock?.close() }
@@ -376,25 +492,23 @@ class HelperBridge(private val ctx: Context) {
         if (connected || tryConnect()) return null
         // No adbd to reach without Wi-Fi (Wireless debugging is off): say so instead of three ADB attempts (#26, #29).
         if (whyStopped() == "wifi") return "the Android phone is not on Wi-Fi, so Wireless debugging is off and the helper cannot start"
-        var last = "helper did not connect"
         token = newToken()   // a fresh token for every launch
         port = newPort()
-        for (attempt in 1..3) {
-            val f = pool.submit<String> { Adb.get(ctx).shell(launchCommand()) }
-            try {
-                f.get(12, TimeUnit.SECONDS)
-                repeat(25) { if (tryConnect()) return null; Thread.sleep(200) }
-            } catch (t: Throwable) {
-                // Timeout or a dead session: throw the connection away so the next attempt starts clean.
-                f.cancel(true)
-                val cause = (t as? java.util.concurrent.ExecutionException)?.cause ?: t
-                last = if (t is java.util.concurrent.TimeoutException) "adb session timed out" else (cause.message ?: cause.javaClass.simpleName)
-                Log.w(TAG, "helper launch attempt $attempt failed: $last")
-            }
+        val f = pool.submit<String> { Adb.get(ctx).shell(launchCommand()) }
+        return try {
+            f.get(12, TimeUnit.SECONDS)
+            repeat(25) { if (tryConnect()) return null; Thread.sleep(200) }
             Adb.reset()
-            Thread.sleep(1500L * attempt)
+            "helper did not connect"
+        } catch (t: Throwable) {
+            // Timeout or a dead session: throw the connection away so the next attempt starts clean.
+            f.cancel(true)
+            val cause = (t as? java.util.concurrent.ExecutionException)?.cause ?: t
+            val last = if (t is java.util.concurrent.TimeoutException) "adb session timed out" else (cause.message ?: cause.javaClass.simpleName)
+            Log.w(TAG, "helper launch failed: $last")
+            Adb.reset()
+            last
         }
-        return last
     }
 
     fun state(): JSONObject {

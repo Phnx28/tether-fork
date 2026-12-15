@@ -68,6 +68,10 @@
     <string name="helper_starting">Starting the audio helper…</string>
     <string name="helper_started">Audio helper running</string>
     <string name="helper_failed_help">Tether keeps trying by itself (when Wi-Fi connects, between calls and when a call starts). If it keeps failing, Android has most likely dropped this phone\'s Wireless debugging pairing (it does after some days unused, or when Wireless debugging is reset): pair again, with the code from Developer options › Wireless debugging › Pair device with pairing code.</string>
+    <string name="helper_recovery_paused">Automatic audio helper recovery stopped. Tap to open Tether and try again.</string>
+    <string name="helper_recovery_refused">Android refused to restart the audio helper. Tap to open Tether and try again.</string>
+    <string name="notif_watchdog_title">Tether link service stopped</string>
+    <string name="notif_watchdog_text">Android refused to restart Tether\'s link service. Tap to open Tether.</string>
     <string name="pair_adb_again">Pair Wireless debugging again</string>
     <string name="helper_why_wifi">The audio helper cannot start: this phone is not on Wi-Fi, so Android has turned Wireless debugging off. Connect to Wi-Fi to start it. For a phone without Wi-Fi, set up TCP debugging (Setup).</string>
     <string name="helper_needs_wifi">Call audio stops when this phone leaves Wi-Fi: Android then turns Wireless debugging off and stops the audio helper with it. With USB debugging on, the helper keeps running without Wi-Fi (no cable needed; some banking apps refuse to run while it is on).</string>

@@ -33,6 +33,8 @@ object HelperMain {
         const val DIAG = 17
         /** App → helper `{do: state|install|remove|reboot}`: the call-audio Magisk module (MagiskModule; answers INFO `{module: …}`). */
         const val MODULE = 18
+        /** App → helper `{n}`: liveness check (answers INFO `{pong: n}` without touching call audio). */
+        const val PING = 19
     }
 
     @JvmStatic
@@ -316,6 +318,8 @@ object HelperMain {
                     }
                     F.CALL -> setActive(Frames.json(payload).optBoolean("active", true))
                     F.PROBE -> { withAudio { stop() }; info(JSONObject().put("probe", CallAudio.probe())) }
+                    // Never touches call audio: the app's periodic liveness check (HelperBridge.ping).
+                    F.PING -> info(JSONObject().put("pong", Frames.json(payload).optString("n")))
                     // Never stops a call's audio: it only looks (dumpsys takes a second or two, so on its own thread).
                     F.DIAG -> {
                         val req = Frames.json(payload)

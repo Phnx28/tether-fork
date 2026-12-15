@@ -16,6 +16,7 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
 import app.tether.R
@@ -24,12 +25,15 @@ import app.tether.adb.Adb
 import app.tether.telecom.TestConnectionService
 import app.tether.ui.MainActivity
 import org.json.JSONObject
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /** Foreground service that keeps the BLE peripheral and the hub alive. */
 class LinkService : Service() {
     private lateinit var app: TetherApp
     private var ble: BlePeripheral? = null
     private val uiListener: () -> Unit = { updateNotification() }
+    private val probeWork = Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "helper-probe").apply { isDaemon = true } }
 
     override fun onCreate() {
         super.onCreate()
@@ -37,6 +41,8 @@ class LinkService : Service() {
         if (Build.VERSION.SDK_INT >= 29) startForeground(NOTIF_LINK, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
         else startForeground(NOTIF_LINK, notification())   // Android 8-9: no service types
         running = this
+        LinkWatchdog.clear(this)
+        LinkWatchdog.schedule(this)
         app.hub.startBackground()
         app.hub.addListener(uiListener)
         ble = BlePeripheral(this) { t -> app.hub.onTransport(t) }
@@ -54,6 +60,11 @@ class LinkService : Service() {
         registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         runCatching { registerReceiver(usbReceiver, IntentFilter(Adb.USB_STATE)) }
         watchWifi()
+        probeWork.scheduleWithFixedDelay({
+            runCatching {
+                if (getSystemService(PowerManager::class.java)?.isInteractive == true) app.hub.helper.probeNow()
+            }.onFailure { Log.w(TAG, "helper probe", it) }
+        }, 10, 10, TimeUnit.SECONDS)
         runCatching { TestConnectionService.register(this) }
     }
 
@@ -91,6 +102,7 @@ class LinkService : Service() {
 
     override fun onDestroy() {
         running = null
+        probeWork.shutdownNow()
         app.hub.removeListener(uiListener)
         runCatching { unregisterReceiver(btReceiver) }
         runCatching { unregisterReceiver(batteryReceiver) }
@@ -189,7 +201,7 @@ class LinkService : Service() {
                     }
                     if (app.prefs.getBoolean("adb_paired", false)) {
                         for (attempt in 1..3) {
-                            val err = app.hub.helper.ensureRunning() ?: break
+                            val err = app.hub.helper.ensureRunning(user = false) ?: break
                             LinkLog.add("audio helper not started on Wi-Fi (attempt $attempt): $err")
                             if (!Adb.onWifi(this@LinkService)) break
                             Thread.sleep(2000)
@@ -243,8 +255,11 @@ class LinkService : Service() {
         const val NOTIF_LINK = 10
         @Volatile var running: LinkService? = null
 
-        fun start(ctx: Context) {
-            ctx.startForegroundService(Intent(ctx, LinkService::class.java))
+        fun start(ctx: Context): Boolean = try {
+            ctx.startForegroundService(Intent(ctx, LinkService::class.java)) != null
+        } catch (t: Throwable) {
+            Log.w(TAG, "could not start link service", t)
+            false
         }
     }
 }
@@ -257,5 +272,6 @@ class BootReceiver : BroadcastReceiver() {
         } catch (t: Throwable) {
             Log.w("Tether", "could not start link service", t)
         }
+        LinkWatchdog.schedule(context)
     }
 }

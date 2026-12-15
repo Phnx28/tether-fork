@@ -12,6 +12,7 @@ import android.os.IBinder
 import android.util.Log
 import app.tether.R
 import app.tether.TetherApp
+import app.tether.link.LinkWatchdog
 
 /**
  * Pairing with Wireless debugging from the notification's code field (issue #1: "it cannot connect and the app
@@ -64,6 +65,7 @@ object AdbPairing {
         }
         if (!paired) return Result.WRONG_CODE to null
         app.prefs.edit().putBoolean("adb_paired", true).apply()
+        LinkWatchdog.schedule(app)
         return try {
             Adb.bootstrap(app)
             app.hub.helper.ensureRunning()

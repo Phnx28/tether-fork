@@ -149,6 +149,10 @@
         </receiver>
 
         <receiver
+            android:name=".link.LinkWatchdogReceiver"
+            android:exported="false" />
+
+        <receiver
             android:name=".data.SmsReceiver"
             android:exported="true"
             android:permission="android.permission.BROADCAST_SMS">

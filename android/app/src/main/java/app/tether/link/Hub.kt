@@ -691,7 +691,7 @@ class Hub(private val app: TetherApp) : ConnectionListener {
             val since = SystemClock.elapsedRealtime() - lastClientSeen
             if (!live && since > 90_000) {
                 LinkLog.add("no client for ${since / 1000} s in airplane mode: switching it off (fail-safe)")
-                helper.ensureRunning()
+                helper.ensureRunning(user = false)
                 airplane(false)
                 app.prefs.edit().putBoolean("airplane_by_tether", false).apply()
                 airplaneCheck?.cancel(false)

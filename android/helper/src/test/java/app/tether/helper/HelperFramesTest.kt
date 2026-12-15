@@ -69,8 +69,8 @@ class HelperFramesTest {
     @Test fun frameTypesNeverChange() {
         // The app (HelperBridge) has its own copy of these numbers; an installed app talks to a helper from its own APK,
         // but a renumbered type would silently break the pair if only one side changed.
-        assertEquals(listOf(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16, 17),
-            listOf(F.HELLO, F.START, F.STOP, F.DOWN, F.UP, F.INFO, F.PROBE, F.QUIT, F.SELFTEST, F.AUTH, F.NET, F.CHALLENGE, F.PROOF, F.LOCAL, F.CALL, F.DIAG))
+        assertEquals(listOf(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16, 17, 18, 19),
+            listOf(F.HELLO, F.START, F.STOP, F.DOWN, F.UP, F.INFO, F.PROBE, F.QUIT, F.SELFTEST, F.AUTH, F.NET, F.CHALLENGE, F.PROOF, F.LOCAL, F.CALL, F.DIAG, F.MODULE, F.PING))
         assertEquals(3, HelperMain.VERSION)
     }
 
