@@ -100,6 +100,11 @@ class HelperExpectedDeath {
     }
 
     @Synchronized
+    fun clear() {
+        deadline = 0L
+    }
+
+    @Synchronized
     fun isExpecting(now: Long): Boolean = deadline != 0L && now <= deadline
 
     @Synchronized
@@ -146,10 +151,12 @@ class HelperRecoverySupervisor(
 
     fun userStopped() {
         manuallyStopped = true
+        death.clear()
     }
 
     fun deviceShuttingDown() {
         death.shutdownStarted()
+        death.clear()
     }
 
     fun attempts(): Int = attempts
@@ -178,20 +185,21 @@ class HelperRecoverySupervisor(
     /** User start: resets a manual stop and a breaker opened by automatic retries. */
     fun userStart(): Outcome {
         manuallyStopped = false
+        death.clear()
         breaker.reset()
         refusalNotified = false
+        failures = 0
         nextAttemptAtMs = 0L
-        return attempt("user", force = true)
+        return attempt("user", force = true, replaceRunning = false, expectDeath = false)
     }
 
     /** Planned replacement of a still-running helper, for example after an app update. */
     fun deliberateReplace(): Outcome {
         if (manuallyStopped) return Outcome.SKIPPED_STOPPED
         if (death.isShuttingDown()) return Outcome.SKIPPED_SHUTDOWN
-        if (platform.isConnected()) death.expect(platform.nowMs(), expectedDeathWindowMs)
         breaker.reset()
         nextAttemptAtMs = 0L
-        return attempt("replace", force = true)
+        return attempt("replace", force = true, replaceRunning = true, expectDeath = true)
     }
 
     private fun onServerRunning() {
@@ -203,7 +211,12 @@ class HelperRecoverySupervisor(
         }
     }
 
-    private fun attempt(trigger: String, force: Boolean): Outcome {
+    private fun attempt(
+        trigger: String,
+        force: Boolean,
+        replaceRunning: Boolean = false,
+        expectDeath: Boolean = false,
+    ): Outcome {
         val now = platform.nowMs()
         synchronized(this) {
             checkAllowed(now, force)?.let { return it }
@@ -215,14 +228,14 @@ class HelperRecoverySupervisor(
             synchronized(this) {
                 checkAllowed(platform.nowMs(), force)?.let { return it }
             }
-            // The helper may have come back while this caller waited for the claim.
-            if (!force && platform.probe()) {
+            // The helper may have come back while this caller waited for the claim. A deliberate
+            // replacement is the one case that may start while the old helper still answers.
+            if (!replaceRunning && platform.probe()) {
                 onServerRunning()
                 return Outcome.NOT_NEEDED
             }
 
-            val openedNow = breaker.record(platform.nowMs())
-            if (openedNow) notify("recovery circuit open: repeated starts did not bring the helper back")
+            if (expectDeath && platform.isConnected()) death.expect(platform.nowMs(), expectedDeathWindowMs)
 
             val result = try {
                 platform.start()
@@ -242,9 +255,12 @@ class HelperRecoverySupervisor(
                     nextAttemptAtMs = 0L
                     return Outcome.STARTED
                 }
+                if (expectDeath) death.clear()
                 failures++
                 nextAttemptAtMs = platform.nowMs() + minOf(maxBackoffMs, baseBackoffMs * failures)
-                if (result == HelperStartResult.REFUSED && !refusalNotified) {
+                if (breaker.record(platform.nowMs())) {
+                    message = "recovery circuit open: repeated starts did not bring the helper back"
+                } else if (result == HelperStartResult.REFUSED && !refusalNotified) {
                     refusalNotified = true
                     message = "platform refused to start the helper ($trigger)"
                 }
@@ -265,46 +281,5 @@ class HelperRecoverySupervisor(
         if (!force && now < nextAttemptAtMs) return Outcome.SKIPPED_COOLDOWN
         if (!force && death.isExpecting(now)) return Outcome.SKIPPED_COOLDOWN
         return null
-    }
-}
-
-/**
- * The trigger that survives the app process: an alarm that checks the watchdog service is
- * alive. The platform supplies [schedule], the running check and the start; a refused start
- * is surfaced once per check rather than retried in a loop. The alarm itself is not a helper
- * probe and must not duplicate the supervisor.
- */
-class HelperWatchdogBackstop(
-    private val schedule: (Long, () -> Unit) -> Unit,
-    private val watchdogRunning: () -> Boolean,
-    private val startWatchdog: () -> HelperStartResult,
-    private val notify: (String) -> Unit,
-    private val intervalMs: Long = 15 * 60_000L,
-) {
-    private var enabled = true
-    private var armed = false
-
-    fun arm() {
-        if (!enabled) return
-        armed = true
-        schedule(intervalMs) { onAlarm() }
-    }
-
-    fun disable() {
-        enabled = false
-        armed = false
-    }
-
-    fun isArmed(): Boolean = armed
-
-    private fun onAlarm() {
-        armed = false
-        if (!enabled) return
-        if (!watchdogRunning()) {
-            if (startWatchdog() == HelperStartResult.REFUSED) {
-                notify("watchdog is not running and the platform refused its start")
-            }
-        }
-        arm()
     }
 }

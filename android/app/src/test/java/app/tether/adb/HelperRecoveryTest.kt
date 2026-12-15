@@ -92,6 +92,33 @@ class HelperRecoveryTest {
     }
 
     @Test
+    fun userStartDoesNotRestartARunningHelper() {
+        val platform = FakePlatform().apply { running = true }
+        val supervisor = HelperRecoverySupervisor(platform, notify = { })
+        assertEquals(HelperRecoverySupervisor.Outcome.NOT_NEEDED, supervisor.userStart())
+        assertEquals(0, platform.startCalls)
+    }
+
+    @Test
+    fun aSuccessfulFifthStartDoesNotNotifyTheBreaker() {
+        val platform = FakePlatform().apply {
+            failStarts = 4
+            result = HelperStartResult.STARTED
+        }
+        val notes = mutableListOf<String>()
+        val supervisor = HelperRecoverySupervisor(platform, notify = notes::add)
+        repeat(80) {
+            if (platform.running) return@repeat
+            platform.advance(1_000)
+            supervisor.probeTick()
+        }
+        assertTrue(platform.running)
+        assertEquals(5, platform.startCalls)
+        assertFalse(supervisor.isBreakerOpen())
+        assertTrue(notes.isEmpty())
+    }
+
+    @Test
     fun failuresOpenBreakerAndUserStartResetsIt() {
         val platform = FakePlatform().apply { result = HelperStartResult.FAILED }
         val notes = mutableListOf<String>()
@@ -147,41 +174,6 @@ class HelperRecoveryTest {
         assertTrue(timeToRecover(30_000) > 30_000)
     }
 
-    @Test
-    fun backstopReArmsAndSurfacesARefusedStart() {
-        val delays = mutableListOf<Long>()
-        val callbacks = mutableListOf<() -> Unit>()
-        val notes = mutableListOf<String>()
-        var running = false
-        var starts = 0
-        val backstop = HelperWatchdogBackstop(
-            schedule = { delay, callback ->
-                delays += delay
-                callbacks += callback
-            },
-            watchdogRunning = { running },
-            startWatchdog = {
-                starts++
-                HelperStartResult.REFUSED
-            },
-            notify = notes::add,
-        )
-        backstop.arm()
-        assertEquals(listOf(900_000L), delays)
-        callbacks.removeAt(0).invoke()
-        assertEquals(1, starts)
-        assertEquals(2, delays.size)
-        assertTrue(notes.isNotEmpty())
-
-        running = true
-        callbacks.removeAt(0).invoke()
-        assertEquals(1, starts)
-        assertEquals(3, delays.size)
-        backstop.disable()
-        backstop.arm()
-        assertEquals(3, delays.size)
-    }
-
     private fun timeToRecover(probePeriodMs: Long): Long {
         val platform = FakePlatform().apply {
             running = true
@@ -201,6 +193,7 @@ class HelperRecoveryTest {
         var running = false
         var hung = false
         var result = HelperStartResult.STARTED
+        var failStarts = 0
         var startDurationMs = 500L
         var startCalls = 0
 
@@ -211,11 +204,12 @@ class HelperRecoveryTest {
         @Synchronized override fun start(): HelperStartResult {
             startCalls++
             now += startDurationMs
-            if (result == HelperStartResult.STARTED) {
+            val outcome = if (startCalls <= failStarts) HelperStartResult.FAILED else result
+            if (outcome == HelperStartResult.STARTED) {
                 running = true
                 hung = false
             }
-            return result
+            return outcome
         }
 
         @Synchronized override fun isConnected(): Boolean = running
