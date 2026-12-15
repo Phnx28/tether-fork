@@ -9,7 +9,7 @@
     <string name="android_phone">Android phone</string>
     <string name="another_device">another device</string>
     <string name="answer">Answer</string>
-    <string name="app_name" translatable="false">Tether Client</string>
+    <string name="app_name" translatable="false">Tether Client Fork</string>
     <string name="battery">Battery %1$d %%%2$s</string>
     <string name="audio_unavailable">Call audio is not available on this Android phone: it needs Android 11 or later. Calls are still answered, placed and ended here, but you hear and speak on the Android phone.</string>
     <string name="audio_blocked">This Android phone\'s software gives Tether no call audio (the call sounds like silence to it). Calls are still answered, placed and ended here, but you hear and speak on the Android phone. A system update, or a self-test during a call that hears the call, turns call audio back on. If calls on the phone itself have no sound either, restart the phone once.</string>
