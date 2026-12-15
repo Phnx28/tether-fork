@@ -25,13 +25,15 @@ jobs:
           distribution: temurin
           java-version: "17"
       - uses: gradle/actions/setup-gradle@v6
-      - name: Build debug-signed release APK
+      - name: Build debug-signed release APKs
         working-directory: android
-        run: ./gradlew --console=plain :app:assembleRelease
-      - name: Upload APK
+        run: ./gradlew --console=plain :app:assembleRelease :client:assembleRelease
+      - name: Upload APKs
         uses: actions/upload-artifact@v7
         with:
-          name: tether-app-release-apk
-          path: android/app/build/outputs/apk/release/app-release.apk
+          name: tether-fork-apks
+          path: |
+            android/app/build/outputs/apk/release/app-release.apk
+            android/client/build/outputs/apk/release/client-release.apk
           retention-days: 14
           if-no-files-found: error
